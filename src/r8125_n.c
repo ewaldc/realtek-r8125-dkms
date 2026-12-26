@@ -11808,7 +11808,7 @@ rtl8125_set_rx_mode(struct net_device *dev)
                 if (netif_msg_link(tp))
                         printk(KERN_NOTICE "%s: Promiscuous mode enabled.\n", dev->name);
 
-                rx_mode |= AcceptAllPhys;
+                rx_mode |= AcceptMulticast | AcceptAllPhys;
          } else if (!(dev->flags & IFF_MULTICAST)) {
                 rx_mode &= ~AcceptMulticast;
         } else if (dev->flags & IFF_ALLMULTI) {
