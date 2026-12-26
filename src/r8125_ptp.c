@@ -77,7 +77,6 @@ static void _rtl8125_phc_gettime(struct rtl8125_private *tp, struct timespec64 *
 static void _rtl8125_phc_settime(struct rtl8125_private *tp, const struct timespec64 *ts64)
 {
         s64 sec = ts64->tv_sec & 0x0000FFFFFFFFFFFF; // 48 bits
-        u32 nsec = (ts64->tv_nsec >> 2); // & 0x3FFFFFFF; / 30 bits
 
         netif_info(tp, drv, tp->dev, "PTP: _phc set time start %lld:%ld\n", sec, ts64->tv_nsec);
         //udelay(50);
