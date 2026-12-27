@@ -1935,6 +1935,15 @@ struct rtl8125_rx_ring {
 
 struct rtl8125_private {
         void __iomem *mmio_addr;    /* memory map physical address */
+
+        /* Copied frames checked against their FCS, see rtl8125_rx_copy() */
+        atomic64_t rx_tail_late;     /* complete only when read again */
+        atomic64_t rx_tail_late_fcs; /* of those, only FCS bytes were late */
+        atomic64_t rx_fcs_bad;       /* still wrong after the last read */
+        atomic64_t rx_fcs_no_budget; /* of those, not read RTL8125_FCS_RETRIES times */
+        atomic64_t rx_fcs_unchecked; /* RXALL is on or the VLAN tag was stripped */
+        bool rx_fcs_seen;            /* the NIC does store the FCS */
+
         struct pci_dev *pci_dev;    /* Index of PCI device */
         struct net_device *dev;
         struct device *device;      /* Cache &pci_dev->dev*/

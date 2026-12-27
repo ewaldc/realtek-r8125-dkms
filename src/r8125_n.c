@@ -55,6 +55,7 @@
 #include <linux/pci-aspm.h>
 #endif
 #include <linux/prefetch.h>
+#include <linux/crc32.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-direct.h>
 #include <linux/pm_runtime.h>
@@ -268,6 +269,25 @@ MODULE_PARM_DESC(timer_count, "Timer Interrupt Interval.");
 
 module_param(eee_enable, int, 0);
 MODULE_PARM_DESC(eee_enable, "Enable Energy Efficient Ethernet.");
+
+static unsigned int rx_fcs_check = 1;
+static int rtl8125_set_rx_fcs_check(const char *val, const struct kernel_param *kp)
+{
+        unsigned int mode;
+        int rc = kstrtouint(val, 0, &mode);
+
+        if (rc)
+                return rc;
+        if (mode > 2)
+                return -EINVAL;
+        return param_set_uint(val, kp);
+}
+static const struct kernel_param_ops rtl8125_rx_fcs_check_ops = {
+        .set = rtl8125_set_rx_fcs_check,
+        .get = param_get_uint,
+};
+module_param_cb(rx_fcs_check, &rtl8125_rx_fcs_check_ops, &rx_fcs_check, 0644);
+MODULE_PARM_DESC(rx_fcs_check, "Check copied frames against their FCS: 0 = off, 1 = read again on mismatch, 2 = also drop frames that stay wrong, once rx_fcs_seen is 1.");
 
 module_param(hwoptimize, ulong, 0);
 MODULE_PARM_DESC(hwoptimize, "Enable HW optimization function.");
@@ -3388,6 +3408,14 @@ static const char rtl8125_gstrings[][ETH_GSTRING_LEN] = {
         "rx_tcam_dropped",
         "tdu",
         "rdu",
+
+        /* software */
+        "rx_tail_late",
+        "rx_tail_late_fcs",
+        "rx_fcs_bad",
+        "rx_fcs_no_budget",
+        "rx_fcs_unchecked",
+        "rx_fcs_seen",
 };
 
 static int rtl8125_get_sset_count(struct net_device *dev, int sset)
@@ -3480,6 +3508,13 @@ rtl8125_get_ethtool_stats(struct net_device *dev, struct ethtool_stats *stats, u
         dma_addr_t paddr;
 
         ASSERT_RTNL();
+
+        data[39] = atomic64_read(&tp->rx_tail_late);
+        data[40] = atomic64_read(&tp->rx_tail_late_fcs);
+        data[41] = atomic64_read(&tp->rx_fcs_bad);
+        data[42] = atomic64_read(&tp->rx_fcs_no_budget);
+        data[43] = atomic64_read(&tp->rx_fcs_unchecked);
+        data[44] = READ_ONCE(tp->rx_fcs_seen);
 
         counters = tp->tally_vaddr;
         paddr = tp->tally_paddr;
@@ -13150,6 +13185,78 @@ static __always_inline bool rtl8125_rx_csum(const u8 rxDescType, u32 status)
         return (status == RxProtoTCP || status == RxProtoUDP);
 }
 
+/* On RK3588, received frames sometimes end with what the buffer held before
+ * (seen with both r8125 and r8169): the CPU sees DescOwn cleared before it can
+ * see the last bytes of the frame, and dma_rmb() does not help against that. The
+ * NIC also stores the FCS it received, so check the copy against it and read the
+ * buffer again until the frame is complete.
+ */
+#define RTL8125_FCS_RESIDUE     0xdebb20e3 /* crc32_le() of a frame with its FCS */
+#define RTL8125_FCS_RETRIES     10         /* per frame, 2 us apart */
+#define RTL8125_FCS_POLL_BUDGET 50         /* per poll: at most 100 us of waiting */
+
+/* Copy a frame and its FCS, len bytes, to skb->data. The descriptor belongs to
+ * the CPU until it is released, so the buffer can be read repeatedly.
+ * Returns 1 if the copy is what the NIC received (assumed when the check is off),
+ * 0 if that is not known, -1 if the frame must be dropped.
+ */
+static int
+rtl8125_rx_copy(struct rtl8125_private *tp, u8 ring_index, struct sk_buff *skb,
+                dma_addr_t addr, u32 len, u32 opts2, u32 *retries)
+{
+        const u8 *buf = phys_to_virt(addr);
+        const unsigned int mode = READ_ONCE(rx_fcs_check);
+        u32 first = len, last = 0, tries = 0, i;
+
+        dma_sync_single_for_cpu(tp->device, addr, len, DMA_FROM_DEVICE);
+        prefetch(buf);
+        skb_copy_to_linear_data(skb, buf, len);
+
+        if (!mode)
+                return 1;
+
+        /* RXALL asks for broken frames. The FCS covers a stripped VLAN tag. */
+        if (unlikely((tp->dev->features & NETIF_F_RXALL) || (opts2 & RxVlanTag))) {
+                atomic64_inc(&tp->rx_fcs_unchecked);
+                return 0;
+        }
+
+        while (unlikely(crc32_le(~0, skb->data, len) != RTL8125_FCS_RESIDUE)) {
+                if (tries == RTL8125_FCS_RETRIES || !*retries) {
+                        atomic64_inc(&tp->rx_fcs_bad);
+                        if (tries < RTL8125_FCS_RETRIES)
+                                atomic64_inc(&tp->rx_fcs_no_budget);
+                        /* Never drop before the FCS has been seen in place. */
+                        return mode == 2 && READ_ONCE(tp->rx_fcs_seen) ? -1 : 0;
+                }
+                tries++;
+                (*retries)--;
+                udelay(2);
+                dma_sync_single_for_cpu(tp->device, addr, len, DMA_FROM_DEVICE);
+                for (i = 0; i < len; i++) {
+                        const u8 byte = READ_ONCE(buf[i]);
+
+                        if (skb->data[i] == byte)
+                                continue;
+                        skb->data[i] = byte;
+                        first = min(first, i);
+                        last = max(last, i);
+                }
+        }
+
+        if (unlikely(!READ_ONCE(tp->rx_fcs_seen)))
+                WRITE_ONCE(tp->rx_fcs_seen, true);
+
+        if (unlikely(tries)) {
+                atomic64_inc(&tp->rx_tail_late);
+                if (first >= len - ETH_FCS_LEN)
+                        atomic64_inc(&tp->rx_tail_late_fcs);
+                netdev_dbg(tp->dev, "late RX tail: queue %u len %u bytes %u-%u reads %u\n",
+                           ring_index, len, first, last, tries + 1);
+        }
+        return 1;
+}
+
 static __always_inline int
 rtl8125_check_rx_desc_error(struct net_device * const dev, const struct rtl8125_private *tp, const u32 status)
 {
@@ -13196,6 +13303,8 @@ rtl8125_rx_interrupt(struct rtl8125_private * const tp, const u8 ring_index, int
         struct device * const device = tp->device;
         u64 rx_buf_phy_addr;
         u32 rx_bytes = 0, rx_packets = 0, pkt_size;
+        u32 fcs_retries = RTL8125_FCS_POLL_BUDGET;
+        int intact;
         u16 entry = ring->cur_rx % NUM_RX_DESC;
 
         do {
@@ -13203,10 +13312,9 @@ rtl8125_rx_interrupt(struct rtl8125_private * const tp, const u8 ring_index, int
                 u8 desc_type = RXDESC_TYPE_NORMAL;
                 struct RxDescV3 ptp_desc, *desc_next;
 #endif //ENABLE_PTP_SUPPORT
-                const void *rx_buf;
                 struct RxDesc *desc = rtl8125_get_rxdesc(tp, ring->RxDescArray, entry);
                 struct sk_buff *skb;
-                u32 i = 0, status;
+                u32 i = 0, status, frame_len;
                 do { // This loop reduces system CPU time and can improve performance for busy networks
                         status = le32_to_cpu(rtl8125_rx_desc_opts1(tp, desc));
                         if (likely(!(status & DescOwn)))
@@ -13240,6 +13348,11 @@ desc_released:
                                 goto release_descriptor;
                 }
                 pkt_size = status & 0x00003fff;
+                if (unlikely(pkt_size < ETH_HLEN + ETH_FCS_LEN)) {
+                        dev->stats.rx_length_errors++;
+                        goto drop_packet;
+                }
+                frame_len = pkt_size;
                 if (likely(!(dev->features & NETIF_F_RXFCS))) {
 #ifdef ENABLE_RX_PACKET_FRAGMENT
                         if (!rtl8125_is_eop(tp, status) && pkt_size == RX_BUF_SIZE) {
@@ -13327,7 +13440,7 @@ ptp_map_and_mark_to_asic:
                 }
 ptp_done:
 #endif
-                skb = napi_alloc_skb(&tp->napi[ring_index], pkt_size);
+                skb = napi_alloc_skb(&tp->napi[ring_index], frame_len);
                 if (unlikely(!skb)) {
                         netdev_err(dev, "Failed to allocate RX skb!\n");
                         goto drop_packet;
@@ -13342,16 +13455,18 @@ ptp_done:
                 }
 #endif //ENABLE_PTP_SUPPORT
 
-                dma_sync_single_for_cpu(device, rx_buf_phy_addr, pkt_size, DMA_FROM_DEVICE);
-                rx_buf = phys_to_virt(rx_buf_phy_addr);
-                prefetch(rx_buf);
-                skb_copy_to_linear_data(skb, rx_buf, pkt_size);
+                intact = rtl8125_rx_copy(tp, ring_index, skb, rx_buf_phy_addr, frame_len,
+                                         le32_to_cpu(rtl8125_rx_desc_opts2(tp, desc)), &fcs_retries);
+                if (unlikely(intact < 0)) {
+                        dev_kfree_skb_any(skb);
+                        goto drop_packet;
+                }
                 // skb_put
                 skb->tail += pkt_size;
                 skb->len = pkt_size;
                 rx_bytes += pkt_size;
                 // Give ownership back to device
-                dma_sync_single_for_device(device, rx_buf_phy_addr, pkt_size, DMA_FROM_DEVICE);
+                dma_sync_single_for_device(device, rx_buf_phy_addr, frame_len, DMA_FROM_DEVICE);
 
 #ifdef ENABLE_RX_PACKET_FRAGMENT
                 if (!rtl8125_is_eop(tp, status)) {
@@ -13366,7 +13481,8 @@ ptp_done:
 #ifdef ENABLE_RSS_SUPPORT
                 rtl8125_rx_hash(tp, desc, skb);
 #endif
-                if (likely(rtl8125_rx_csum(tp->RxDescType, status)))
+                /* The NIC checks before DMA, so its verdict holds only for an intact copy. */
+                if (likely(intact && rtl8125_rx_csum(tp->RxDescType, status)))
                 //if (likely(rtl8125_rx_csum(tp->RxDescType, desc)))
                         skb->ip_summed = CHECKSUM_UNNECESSARY;
                 else
